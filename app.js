@@ -15,13 +15,17 @@ const FORMATS = [
   ['auto', 'Automaticky'], ['ean13', 'EAN-13'], ['ean8', 'EAN-8'], ['upca', 'UPC-A'], ['upce', 'UPC-E'],
   ['code128', 'Code 128'], ['code39', 'Code 39'], ['code93', 'Code 93'], ['interleaved2of5', 'ITF'],
   ['rationalizedCodabar', 'Codabar'], ['qrcode', 'QR kód'], ['pdf417', 'PDF417'], ['azteccode', 'Aztec'],
-  ['datamatrix', 'Data Matrix'], ['none', 'Bez kódu (len číslo)']
+  ['datamatrix', 'Data Matrix'], ['microqrcode', 'Micro QR'],
+  ['databarexpandedstacked', 'GS1 DataBar Expanded'], ['databaromni', 'GS1 DataBar'], ['databarlimited', 'GS1 DataBar Limited'],
+  ['none', 'Bez kódu (len číslo)']
 ];
-const TWO_D = new Set(['qrcode', 'azteccode', 'datamatrix']);
+const TWO_D = new Set(['qrcode', 'azteccode', 'datamatrix', 'microqrcode']);
+const GS1 = new Set(['databarexpandedstacked', 'databaromni', 'databarlimited']);
 const ZX2BWIP = {
-  QR_CODE: 'qrcode', EAN_13: 'ean13', EAN_8: 'ean8', UPC_A: 'upca', UPC_E: 'upce', CODE_128: 'code128',
-  CODE_39: 'code39', CODE_93: 'code93', ITF: 'interleaved2of5', CODABAR: 'rationalizedCodabar',
-  PDF_417: 'pdf417', AZTEC: 'azteccode', DATA_MATRIX: 'datamatrix'
+  QRCode: 'qrcode', MicroQRCode: 'microqrcode', 'EAN-13': 'ean13', 'EAN-8': 'ean8', 'UPC-A': 'upca', 'UPC-E': 'upce',
+  Code128: 'code128', Code39: 'code39', Code93: 'code93', ITF: 'interleaved2of5', Codabar: 'rationalizedCodabar',
+  PDF417: 'pdf417', Aztec: 'azteccode', DataMatrix: 'datamatrix', DataBar: 'databaromni',
+  DataBarExpanded: 'databarexpandedstacked', DataBarLimited: 'databarlimited'
 };
 const COLORS = ['#111113', '#e4002b', '#ff6a13', '#ffd400', '#1aa34a', '#0a7f6f', '#0050aa', '#5b3fd6', '#c2185b', '#8a6a4f', '#9aa0a6', '#f2f2f2'];
 // Obchody bežné v SK / CZ / AT – iba názov a približná farba značky
@@ -86,7 +90,8 @@ function drawCode(cv, text, fmt, big) {
   if (!window.bwipjs || fmt === 'none' || !text) return false;
   const two = TWO_D.has(fmt);
   const opts = { bcid: fmt, text: String(text), scale: big ? (two ? 8 : 4) : (two ? 5 : 3), paddingwidth: 2, paddingheight: 2 };
-  if (!two && fmt !== 'pdf417') opts.height = big ? 26 : 16;
+  if (!two && fmt !== 'pdf417' && !GS1.has(fmt)) opts.height = big ? 26 : 16;
+  if (fmt === 'databarexpandedstacked') opts.segments = 8;
   if (fmt === 'pdf417') opts.columns = 4;
   try { bwipjs.toCanvas(cv, opts); cv.classList.toggle('two', two); return true; } catch (e) { return false; }
 }
@@ -324,20 +329,28 @@ $('#dCopy').onclick = async () => {
 
 /* ---------- skenovanie ---------- */
 const scan = $('#scan'), vid = $('#vid');
-let reader = null, onScan = null, onCancel = null, stream = null;
-function hints() {
-  const Z = window.ZXing, h = new Map();
-  h.set(Z.DecodeHintType.TRY_HARDER, true);
-  h.set(Z.DecodeHintType.POSSIBLE_FORMATS, Object.keys(ZX2BWIP).map(k => Z.BarcodeFormat[k]).filter(v => v !== undefined));
-  return h;
+let onScan = null, onCancel = null, stream = null;
+const ZXV = '2.2.4';
+let zxReady = null;
+// načíta WASM čítač kódov (zxing-cpp) – súbor sa cachuje v service workeri
+function zx() {
+  if (!window.ZXingWASM) return Promise.reject(new Error('nolib'));
+  if (!zxReady) {
+    zxReady = Promise.resolve(ZXingWASM.prepareZXingModule({ fireImmediately: true, overrides: { locateFile: (p, pre) => p.endsWith('.wasm') ? `https://cdn.jsdelivr.net/npm/zxing-wasm@${ZXV}/dist/reader/zxing_reader.wasm` : pre + p } }))
+      .catch(e => { zxReady = null; throw e; });
+  }
+  return zxReady;
 }
-function resultToCard(res) {
-  const name = window.ZXing.BarcodeFormat[res.getBarcodeFormat()];
-  return { number: res.getText(), format: ZX2BWIP[name] || 'code128' };
+const ZXOPTS = { tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true, maxNumberOfSymbols: 1, formats: [] };
+function resultToCard(r) {
+  let fmt = ZX2BWIP[r.format] || 'code128', text = r.text;
+  if (fmt === 'databaromni' && /^\d{14}$/.test(text)) text = '(01)' + text;
+  return { number: text, format: fmt };
 }
+const pickValid = list => (list || []).find(x => x.isValid && x.text);
+let scanning = false, loopT = null;
 function stopScan() {
-  try { reader && reader.reset(); } catch (e) {}
-  reader = null;
+  scanning = false; clearTimeout(loopT);
   try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {}
   stream = null; vid.srcObject = null; scan.hidden = true; onScan = onCancel = null;
 }
@@ -346,22 +359,43 @@ async function startScan(cb, cancel) {
   onCancel = cancel || null;
   scan.hidden = false; $('#sTorch').hidden = true; $('#sPad').hidden = false;
   $('#sMsg').textContent = 'Namier kameru na čiarový alebo QR kód.';
-  if (!window.ZXing) { $('#sMsg').textContent = 'Skener sa ešte načítava…'; await new Promise(r => setTimeout(r, 800)); }
-  if (!navigator.mediaDevices?.getUserMedia || !window.ZXing) { $('#sMsg').textContent = 'Kamera tu nie je dostupná. Použi fotku alebo zadaj číslo ručne.'; return; }
+  if (!navigator.mediaDevices?.getUserMedia) { $('#sMsg').textContent = 'Kamera tu nie je dostupná. Použi fotku alebo zadaj číslo ručne.'; return; }
   try {
-    reader = new ZXing.BrowserMultiFormatReader(hints(), 250);
-    await reader.decodeFromConstraints({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } }, vid, res => {
-      if (!res || !reader) return;
-      vib(60); const r = resultToCard(res), f = onScan; stopScan(); f && f(r);
-    });
-    stream = vid.srcObject;
-    const track = stream && stream.getVideoTracks()[0], caps = track && track.getCapabilities ? track.getCapabilities() : {};
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    if (scan.hidden) { stream.getTracks().forEach(t => t.stop()); stream = null; return; }
+    vid.srcObject = stream;
+    await vid.play().catch(() => {});
+    const track = stream.getVideoTracks()[0], caps = track.getCapabilities ? track.getCapabilities() : {};
     if (caps.torch) { $('#sTorch').hidden = false; $('#sPad').hidden = true; }
+    if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
   } catch (e) {
     $('#sMsg').textContent = e && e.name === 'NotAllowedError'
       ? 'Prístup ku kamere je zamietnutý. Povoľ ho v Nastaveniach, alebo použi fotku.'
       : 'Kameru sa nepodarilo spustiť. Skús fotku alebo ručné zadanie.';
+    return;
   }
+  try { await zx(); } catch (e) { $('#sMsg').textContent = 'Skener sa nenačítal. Skontroluj pripojenie a skús znova.'; return; }
+  scanning = true;
+  const cv = document.createElement('canvas'), ctx = cv.getContext('2d', { willReadFrequently: true });
+  let n = 0;
+  const tick = async () => {
+    if (!scanning) return;
+    const w = vid.videoWidth, h = vid.videoHeight;
+    if (w && h) {
+      // stred záberu (oblasť rámčeka) + každý 3. snímok celý záber
+      const full = n++ % 3 === 2;
+      const cw = full ? w : Math.round(w * .9), ch = full ? h : Math.round(Math.min(h, w * .9 / 1.2));
+      const sx = (w - cw) / 2, sy = (h - ch) / 2, sc = Math.min(1, 1280 / Math.max(cw, ch));
+      cv.width = Math.round(cw * sc); cv.height = Math.round(ch * sc);
+      ctx.drawImage(vid, sx, sy, cw, ch, 0, 0, cv.width, cv.height);
+      try {
+        const hit = pickValid(await ZXingWASM.readBarcodes(ctx.getImageData(0, 0, cv.width, cv.height), ZXOPTS));
+        if (hit && scanning) { vib(60); const r = resultToCard(hit), f = onScan; stopScan(); f && f(r); return; }
+      } catch (e) {}
+    }
+    loopT = setTimeout(tick, 60);
+  };
+  tick();
 }
 let torch = false;
 $('#sTorch').onclick = async () => { try { torch = !torch; await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch }] }); } catch (e) {} };
@@ -369,27 +403,12 @@ $('#sX').onclick = () => { const f = onCancel; stopScan(); f && f(); };
 $('#sMan').onclick = () => { const f = onCancel; stopScan(); f ? f() : openForm({}); };
 $('#sPhoto').onclick = () => { $('#fPhoto').click(); };
 
-// dekódovanie z obrázka – skúša viac veľkostí a otočení
+// dekódovanie z obrázka (fotka, screenshot)
 async function decodeImage(file) {
-  const Z = window.ZXing; if (!Z) throw new Error('nolib');
-  const url = URL.createObjectURL(file);
-  const img = await new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ko; i.src = url; });
-  const mfr = new Z.MultiFormatReader(), h = hints(); mfr.setHints(h);
-  const cv = document.createElement('canvas'), ctx = cv.getContext('2d', { willReadFrequently: true });
-  try {
-    for (const max of [1400, 2200, 900, 3000]) {
-      for (const rot of [0, 90]) {
-        const s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-        const w = Math.round(img.naturalWidth * s), hh = Math.round(img.naturalHeight * s);
-        if (rot) { cv.width = hh; cv.height = w; ctx.setTransform(0, 1, -1, 0, hh, 0); } else { cv.width = w; cv.height = hh; ctx.setTransform(1, 0, 0, 1, 0, 0); }
-        ctx.drawImage(img, 0, 0, w, hh);
-        for (const B of [Z.HybridBinarizer, Z.GlobalHistogramBinarizer]) {
-          try { return mfr.decode(new Z.BinaryBitmap(new B(new Z.HTMLCanvasElementLuminanceSource(cv))), h); } catch (e) {}
-        }
-      }
-    }
-  } finally { URL.revokeObjectURL(url); }
-  throw new Error('notfound');
+  await zx();
+  const hit = pickValid(await ZXingWASM.readBarcodes(file, ZXOPTS));
+  if (!hit) throw new Error('notfound');
+  return hit;
 }
 $('#fPhoto').addEventListener('change', async e => {
   const file = e.target.files[0]; e.target.value = ''; if (!file) return;

@@ -21,7 +21,7 @@ Kamera a offline režim potrebujú **HTTPS**. Ktorákoľvek z týchto možností
 - `index.html` – rozloženie a štýly
 - `app.js` – logika (karty, krajiny SK/CZ/AT, skener, záloha)
 - `sw.js` – offline cache (pri úprave súborov zvýš `V = 'zlavkarty-vN'`)
-- čítanie kódov – CDN jsDelivr, cache v service workeri: (@zxing/library 0.21.3, Apache-2.0)
+- čítanie kódov – CDN jsDelivr, cache v service workeri: (zxing-wasm 2.2.4 – zxing-cpp, Apache-2.0)
 - generovanie kódov – CDN jsDelivr: (bwip-js 4.5.1, MIT)
 
 ## Formát zálohy
